@@ -1,0 +1,364 @@
+  generator client {
+    provider = "prisma-client"
+    output   = "../src/generated/prisma"
+  }
+
+  datasource db {
+    provider = "postgresql"
+  }
+
+  // ─── IDENTITY & ACCESS ─────────────────────────────────
+
+  model User {
+    id           String   @id @default(uuid()) @db.Uuid
+    email        String   @unique
+    passwordHash String   @map("password_hash")
+    displayName  String   @map("display_name")
+    createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz()
+    updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz()
+
+    memberships          TenantMembership[]
+    createdItems         Item[]               @relation("ItemCreatedBy")
+    approvalVotes        ApprovalVote[]       @relation("VoterVotes")
+    delegatedVotes       ApprovalVote[]       @relation("DelegatedFromVotes")
+    delegationsGiven     ApprovalDelegation[] @relation("DelegatorDelegations")
+    delegationsReceived  ApprovalDelegation[] @relation("DelegateDelegations")
+    approvalAssignments  ApprovalAssignee[]
+    auditLogs            AuditLog[]
+
+    @@map("users")
+  }
+
+  model Tenant {
+    id        String   @id @default(uuid()) @db.Uuid
+    name      String
+    slug      String   @unique
+    createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+    updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz()
+
+    memberships          TenantMembership[]
+    workflows            Workflow[]
+    items                Item[]
+    approvalDelegations  ApprovalDelegation[]
+    auditLogs            AuditLog[]
+    idempotencyKeys      IdempotencyKey[]
+    slaRules             SlaRule[]
+
+    @@map("tenants")
+  }
+
+  enum TenantRole {
+    ADMIN
+    MEMBER
+    APPROVER
+
+    @@map("tenant_role")
+  }
+
+  model TenantMembership {
+    id        String     @id @default(uuid()) @db.Uuid
+    tenantId  String     @map("tenant_id") @db.Uuid
+    userId    String     @map("user_id") @db.Uuid
+    role      TenantRole
+    createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz()
+    updatedAt DateTime   @updatedAt @map("updated_at") @db.Timestamptz()
+
+    tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+    user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+    @@unique([tenantId, userId])
+    @@index([userId])
+    @@index([tenantId, role])
+    @@index([tenantId, createdAt(sort: Desc)])
+    @@map("tenant_memberships")
+  }
+
+  // ─── WORKFLOW ENGINE ────────────────────────────────────
+
+  model Workflow {
+    id        String   @id @default(uuid()) @db.Uuid
+    tenantId  String   @map("tenant_id") @db.Uuid
+    name      String
+    groupId   String   @map("group_id") @db.Uuid
+    version   Int      @default(1)
+    isActive  Boolean  @default(true) @map("is_active")
+    createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+    updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz()
+
+    tenant      Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+    states      WorkflowState[]
+    transitions WorkflowTransition[]
+    items       Item[]
+    delegations ApprovalDelegation[]
+    slaRules    SlaRule[]
+
+    @@unique([tenantId, name, version])
+    @@index([tenantId, isActive])
+    @@index([tenantId, createdAt(sort: Desc)])
+    @@index([tenantId, groupId])
+    @@map("workflows")
+  }
+
+  enum StateType {
+    INITIAL
+    INTERMEDIATE
+    TERMINAL
+
+    @@map("state_type")
+  }
+
+  model WorkflowState {
+    id         String    @id @default(uuid()) @db.Uuid
+    workflowId String    @map("workflow_id") @db.Uuid
+    name       String
+    stateType  StateType @map("state_type")
+    position   Int
+
+    workflow             Workflow              @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+    transitionsFrom      WorkflowTransition[]  @relation("TransitionFromState")
+    transitionsTo        WorkflowTransition[]  @relation("TransitionToState")
+    transitionsRejectTo  WorkflowTransition[]  @relation("TransitionRejectToState")
+    currentItems         Item[]                @relation("ItemCurrentState")
+    slaRules             SlaRule[]
+
+    @@unique([workflowId, name])
+    @@index([workflowId])
+    @@map("workflow_states")
+  }
+
+  enum ApprovalStrategy {
+    SINGLE
+    ALL
+    QUORUM
+
+    @@map("approval_strategy")
+  }
+
+  model WorkflowTransition {
+    id               String            @id @default(uuid()) @db.Uuid
+    workflowId       String            @map("workflow_id") @db.Uuid
+    fromStateId      String            @map("from_state_id") @db.Uuid
+    toStateId        String            @map("to_state_id") @db.Uuid
+    rejectToStateId  String?           @map("reject_to_state_id") @db.Uuid
+    name             String
+    requiresApproval Boolean           @default(false) @map("requires_approval")
+    approvalStrategy ApprovalStrategy? @map("approval_strategy")
+    approvalQuorum   Int?              @map("approval_quorum")
+    allowedRoles     TenantRole[]      @default([MEMBER, ADMIN]) @map("allowed_roles")
+
+    workflow         Workflow           @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+    fromState        WorkflowState      @relation("TransitionFromState", fields: [fromStateId], references: [id], onDelete: Cascade)
+    toState          WorkflowState      @relation("TransitionToState", fields: [toStateId], references: [id], onDelete: Cascade)
+    rejectToState    WorkflowState?     @relation("TransitionRejectToState", fields: [rejectToStateId], references: [id], onDelete: SetNull)
+    approvalRequests ApprovalRequest[]
+
+    @@unique([workflowId, fromStateId, toStateId])
+    @@index([workflowId])
+    @@map("workflow_transitions")
+  }
+
+  // ─── ITEMS ──────────────────────────────────────────────
+
+  model Item {
+    id             String   @id @default(uuid()) @db.Uuid
+    tenantId       String   @map("tenant_id") @db.Uuid
+    workflowId     String   @map("workflow_id") @db.Uuid
+    currentStateId String   @map("current_state_id") @db.Uuid
+    title          String
+    description    String   @default("")
+    version        Int      @default(1)
+    createdBy      String   @map("created_by") @db.Uuid
+    createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz()
+    updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz()
+    stateEnteredAt DateTime @default(now()) @map("state_entered_at") @db.Timestamptz()
+
+    tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+    workflow         Workflow           @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+    currentState     WorkflowState      @relation("ItemCurrentState", fields: [currentStateId], references: [id])
+    creator          User               @relation("ItemCreatedBy", fields: [createdBy], references: [id], onDelete: Restrict)
+    approvalRequests ApprovalRequest[]
+    slaBreaches      SlaBreach[]
+
+    @@index([tenantId, currentStateId])
+    @@index([tenantId, workflowId])
+    @@index([tenantId, createdAt])
+    @@index([tenantId, currentStateId, stateEnteredAt])
+    @@index([createdBy])
+    @@map("items")
+  }
+
+  // ─── APPROVALS ──────────────────────────────────────────
+
+  enum ApprovalStatus {
+    PENDING
+    APPROVED
+    REJECTED
+    CANCELLED
+    CONSUMED
+
+    @@map("approval_status")
+  }
+
+  model ApprovalRequest {
+    id           String         @id @default(uuid()) @db.Uuid
+    itemId       String         @map("item_id") @db.Uuid
+    transitionId String         @map("transition_id") @db.Uuid
+    status       ApprovalStatus @default(PENDING)
+    createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz()
+    resolvedAt   DateTime?      @map("resolved_at") @db.Timestamptz()
+
+    item       Item                @relation(fields: [itemId], references: [id], onDelete: Cascade)
+    transition WorkflowTransition  @relation(fields: [transitionId], references: [id])
+    votes      ApprovalVote[]
+    assignees  ApprovalAssignee[]
+
+    @@index([itemId, status])
+    @@index([itemId, transitionId, status])
+    @@index([transitionId])
+    @@map("approval_requests")
+  }
+
+  model ApprovalAssignee {
+    id                String          @id @default(uuid()) @db.Uuid
+    approvalRequestId String          @map("approval_request_id") @db.Uuid
+    userId            String          @map("user_id") @db.Uuid
+
+    approvalRequest   ApprovalRequest @relation(fields: [approvalRequestId], references: [id], onDelete: Cascade)
+    user              User            @relation(fields: [userId], references: [id])
+
+    @@unique([approvalRequestId, userId])
+    @@index([userId])
+    @@map("approval_assignees")
+  }
+
+  enum VoteDecision {
+    APPROVED
+    REJECTED
+
+    @@map("vote_decision")
+  }
+
+  model ApprovalVote {
+    id                String       @id @default(uuid()) @db.Uuid
+    approvalRequestId String       @map("approval_request_id") @db.Uuid
+    userId            String       @map("user_id") @db.Uuid
+    delegatedFrom     String?      @map("delegated_from") @db.Uuid
+    decision          VoteDecision
+    comment           String?
+    createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz()
+
+    approvalRequest ApprovalRequest @relation(fields: [approvalRequestId], references: [id], onDelete: Cascade)
+    voter           User            @relation("VoterVotes", fields: [userId], references: [id])
+    delegator       User?           @relation("DelegatedFromVotes", fields: [delegatedFrom], references: [id])
+
+    @@unique([approvalRequestId, userId])
+    @@index([userId])
+    @@index([approvalRequestId, delegatedFrom])
+    @@map("approval_votes")
+  }
+
+  model ApprovalDelegation {
+    id          String    @id @default(uuid()) @db.Uuid
+    tenantId    String    @map("tenant_id") @db.Uuid
+    delegatorId String    @map("delegator_id") @db.Uuid
+    delegateId  String    @map("delegate_id") @db.Uuid
+    workflowId  String?   @map("workflow_id") @db.Uuid
+    validFrom   DateTime  @default(now()) @map("valid_from") @db.Timestamptz()
+    validUntil  DateTime? @map("valid_until") @db.Timestamptz()
+    isActive    Boolean   @default(true) @map("is_active")
+    createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+
+    tenant    Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+    delegator User      @relation("DelegatorDelegations", fields: [delegatorId], references: [id])
+    delegate  User      @relation("DelegateDelegations", fields: [delegateId], references: [id])
+    workflow  Workflow?  @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+    // NOTE: The composite unique with nullable workflowId is enforced via two partial
+    // unique indexes in a custom migration (one for non-null, one for null workflowId).
+    // Prisma's @@unique doesn't handle NULL correctly in PostgreSQL.
+    @@index([tenantId, delegateId, isActive])
+    @@index([delegatorId])
+    @@map("approval_delegations")
+  }
+
+  // ─── AUDIT LOG ──────────────────────────────────────────
+
+  model AuditLog {
+    id         String   @id @default(uuid()) @db.Uuid
+    tenantId   String   @map("tenant_id") @db.Uuid
+    entityType String   @map("entity_type")
+    entityId   String   @map("entity_id") @db.Uuid
+    action     String
+    actorId    String   @map("actor_id") @db.Uuid
+    oldValue   Json?    @map("old_value")
+    newValue   Json?    @map("new_value")
+    metadata   Json     @default("{}")
+    createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+    tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+    actor  User   @relation(fields: [actorId], references: [id])
+
+    @@index([tenantId, entityType, entityId])
+    @@index([tenantId, createdAt(sort: Desc)])
+    @@index([actorId])
+    @@map("audit_logs")
+  }
+
+  // ─── IDEMPOTENCY ────────────────────────────────────────
+
+  model IdempotencyKey {
+    id              String   @id @default(uuid()) @db.Uuid
+    tenantId        String   @map("tenant_id") @db.Uuid
+    key             String
+    method          String
+    path            String
+    requestBodyHash String   @map("request_body_hash") @db.VarChar(64)
+    statusCode      Int      @map("status_code")
+    responseBody    Json     @map("response_body")
+    createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz()
+    expiresAt       DateTime @map("expires_at") @db.Timestamptz()
+
+    tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+    @@unique([tenantId, key, method, path], map: "idempotency_keys_tenant_id_key_method_path_key")
+    @@index([expiresAt])
+    @@map("idempotency_keys")
+  }
+
+  // ─── SLA (Optional) ────────────────────────────────────
+
+  model SlaRule {
+    id               String   @id @default(uuid()) @db.Uuid
+    tenantId         String   @map("tenant_id") @db.Uuid
+    workflowId       String?  @map("workflow_id") @db.Uuid
+    stateId          String?  @map("state_id") @db.Uuid
+    maxDurationMs    BigInt   @map("max_duration_ms")
+    escalationAction Json     @default("{}") @map("escalation_action")
+    createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+    tenant   Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+    workflow Workflow?       @relation(fields: [workflowId], references: [id], onDelete: Restrict)
+    state    WorkflowState? @relation(fields: [stateId], references: [id], onDelete: Restrict)
+    breaches SlaBreach[]
+
+    @@index([tenantId])
+    @@index([tenantId, workflowId, stateId])
+    @@index([stateId])
+    @@map("sla_rules")
+  }
+
+  model SlaBreach {
+    id         String   @id @default(uuid()) @db.Uuid
+    slaRuleId  String   @map("sla_rule_id") @db.Uuid
+    itemId     String   @map("item_id") @db.Uuid
+    breachedAt DateTime @default(now()) @map("breached_at") @db.Timestamptz()
+    resolved   Boolean  @default(false)
+
+    slaRule SlaRule @relation(fields: [slaRuleId], references: [id], onDelete: Cascade)
+    item    Item   @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+    @@index([slaRuleId])
+    @@index([itemId])
+    @@index([slaRuleId, itemId, resolved])
+    @@map("sla_breaches")
+  }
